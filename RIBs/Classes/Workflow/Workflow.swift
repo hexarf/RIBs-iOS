@@ -1,50 +1,28 @@
 //
-//  Copyright (c) 2017. Uber Technologies
-//
-//  Licensed under the Apache License, Version 2.0 (the "License");
-//  you may not use this file except in compliance with the License.
-//  You may obtain a copy of the License at
-//
-//  http://www.apache.org/licenses/LICENSE-2.0
-//
-//  Unless required by applicable law or agreed to in writing, software
-//  distributed under the License is distributed on an "AS IS" BASIS,
-//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-//  See the License for the specific language governing permissions and
-//  limitations under the License.
+//  Licensed under the Apache License, Version 2.0
 //
 
-import RxSwift
+import Foundation
 
 /// Defines the base class for a sequence of steps that execute a flow through the application RIB tree.
 ///
 /// At each step of a `Workflow` is a pair of value and actionable item. The value can be used to make logic decisions.
-/// The actionable item is invoked to perform logic for the step. Typically the actionable item is the `Interactor` of a
-/// RIB.
+/// The actionable item is invoked to perform logic for the step. Typically the actionable item is the `Interactor` of a RIB.
 ///
 /// A workflow should always start at the root of the tree.
 open class Workflow<ActionableItemType> {
 
-    /// Called when the last step observable is completed.
-    ///
-    /// Subclasses should override this method if they want to execute logic at this point in the `Workflow` lifecycle.
-    /// The default implementation does nothing.
+    /// Called when the last step is completed.
     open func didComplete() {
         // No-op
     }
 
     /// Called when the `Workflow` is forked.
-    ///
-    /// Subclasses should override this method if they want to execute logic at this point in the `Workflow` lifecycle.
-    /// The default implementation does nothing.
     open func didFork() {
         // No-op
     }
 
-    /// Called when the last step observable is has error.
-    ///
-    /// Subclasses should override this method if they want to execute logic at this point in the `Workflow` lifecycle.
-    /// The default implementation does nothing.
+    /// Called when the `Workflow` receives an error.
     open func didReceiveError(_ error: Error) {
         // No-op
     }
@@ -52,12 +30,14 @@ open class Workflow<ActionableItemType> {
     /// Initializer.
     public init() {}
 
+    private let subject = AsyncPassthroughSubject<(ActionableItemType, ())>()
+
     /// Execute the given closure as the root step.
     ///
     /// - parameter onStep: The closure to execute for the root step.
     /// - returns: The next step.
-    public final func onStep<NextActionableItemType, NextValueType>(_ onStep: @escaping (ActionableItemType) -> Observable<(NextActionableItemType, NextValueType)>) -> Step<ActionableItemType, NextActionableItemType, NextValueType> {
-        return Step(workflow: self, observable: subject.asObservable().take(1))
+    public final func onStep<NextActionableItemType, NextValueType>(_ onStep: @escaping (ActionableItemType) -> AsyncStream<(NextActionableItemType, NextValueType)>) -> Step<ActionableItemType, NextActionableItemType, NextValueType> {
+        return Step(workflow: self, stream: subject.stream)
             .onStep { (actionableItem: ActionableItemType, _) in
                 onStep(actionableItem)
             }
@@ -66,161 +46,116 @@ open class Workflow<ActionableItemType> {
     /// Subscribe and start the `Workflow` sequence.
     ///
     /// - parameter actionableItem: The initial actionable item for the first step.
-    /// - returns: The disposable of this workflow.
-    public final func subscribe(_ actionableItem: ActionableItemType) -> Disposable {
-        guard compositeDisposable.count > 0 else {
-            assertionFailure("Attempt to subscribe to \(self) before it is comitted.")
-            return Disposables.create()
-        }
-
-        subject.onNext((actionableItem, ()))
-        return compositeDisposable
-    }
-
-    // MARK: - Private
-
-    private let subject = PublishSubject<(ActionableItemType, ())>()
-    private var didInvokeComplete = false
-
-    /// The composite disposable that contains all subscriptions including the original workflow
-    /// as well as all the forked ones.
-    fileprivate let compositeDisposable = CompositeDisposable()
-
-    fileprivate func didCompleteIfNotYet() {
-        // Since a workflow may be forked to produce multiple subscribed Rx chains, we should
-        // ensure the didComplete method is only invoked once per Workflow instance. See `Step.commit`
-        // on why the side-effects must be added at the end of the Rx chains.
-        guard !didInvokeComplete else {
-            return
-        }
-        didInvokeComplete = true
-        didComplete()
+    @discardableResult
+    public final func subscribe(_ actionableItem: ActionableItemType) -> Task<Void, Never> {
+        subject.send((actionableItem, ()))
+        // Return a no-op task for API symmetry with Rx version.
+        return Task { }
     }
 }
 
 /// Defines a single step in a `Workflow`.
 ///
-/// A step may produce a next step with a new value and actionable item, eventually forming a sequence of `Workflow`
-/// steps.
+/// A step may produce a next step with a new value and actionable item, eventually forming a sequence of `Workflow` steps.
 ///
 /// Steps are asynchronous by nature.
 open class Step<WorkflowActionableItemType, ActionableItemType, ValueType> {
 
     private let workflow: Workflow<WorkflowActionableItemType>
-    private var observable: Observable<(ActionableItemType, ValueType)>
+    private var stream: AsyncStream<(ActionableItemType, ValueType)>
 
-    fileprivate init(workflow: Workflow<WorkflowActionableItemType>, observable: Observable<(ActionableItemType, ValueType)>) {
+    fileprivate init(workflow: Workflow<WorkflowActionableItemType>, stream: AsyncStream<(ActionableItemType, ValueType)>) {
         self.workflow = workflow
-        self.observable = observable
+        self.stream = stream
     }
 
     /// Executes the given closure for this step.
     ///
     /// - parameter onStep: The closure to execute for the `Step`.
     /// - returns: The next step.
-    public final func onStep<NextActionableItemType, NextValueType>(_ onStep: @escaping (ActionableItemType, ValueType) -> Observable<(NextActionableItemType, NextValueType)>) -> Step<WorkflowActionableItemType, NextActionableItemType, NextValueType> {
-        let confinedNextStep = observable
-            .flatMapLatest { (actionableItem, value) -> Observable<(Bool, ActionableItemType, ValueType)> in
-                // We cannot use generic constraint here since Swift requires constraints be
-                // satisfied by concrete types, preventing using protocol as actionable type.
-                if let interactor = actionableItem as? Interactable {
-                    return interactor
-                        .isActiveStream
-                        .map({ (isActive: Bool) -> (Bool, ActionableItemType, ValueType) in
-                            (isActive, actionableItem, value)
-                        })
-                } else {
-                    return Observable.just((true, actionableItem, value))
-                }
-            }
-            .filter { (isActive: Bool, _, _) -> Bool in
-                isActive
-            }
-            .take(1)
-            .flatMapLatest { (_, actionableItem: ActionableItemType, value: ValueType) -> Observable<(NextActionableItemType, NextValueType)> in
-                onStep(actionableItem, value)
-            }
-            .take(1)
-            .share()
+    public final func onStep<NextActionableItemType, NextValueType>(_ onStep: @escaping (ActionableItemType, ValueType) -> AsyncStream<(NextActionableItemType, NextValueType)>) -> Step<WorkflowActionableItemType, NextActionableItemType, NextValueType> {
 
-        return Step<WorkflowActionableItemType, NextActionableItemType, NextValueType>(workflow: workflow, observable: confinedNextStep)
+        let nextStream: AsyncStream<(NextActionableItemType, NextValueType)> = AsyncStream { continuation in
+            let task = Task {
+                // Take the first element from the current step.
+                var first: (ActionableItemType, ValueType)?
+                var iterator = stream.makeAsyncIterator()
+                first = try? await iterator.next().map { $0 }
+
+                guard let (actionableItem, value) = first else {
+                    continuation.finish()
+                    return
+                }
+
+                // If actionable item is an Interactable, wait until it is active.
+                if let interactable = actionableItem as? Interactable {
+                    if !interactable.isActive {
+                        for await isActive in interactable.isActiveStream {
+                            if isActive { break }
+                        }
+                    }
+                }
+
+                // Invoke user closure and take the first element it produces.
+                var nextIterator = onStep(actionableItem, value).makeAsyncIterator()
+                if let produced = try? await nextIterator.next() {
+                    _ = continuation.yield(produced)
+                }
+
+                continuation.finish()
+            }
+
+            continuation.onTermination = { @Sendable _ in
+                task.cancel()
+            }
+        }
+
+        return Step<WorkflowActionableItemType, NextActionableItemType, NextValueType>(workflow: workflow, stream: nextStream)
     }
 
     /// Executes the given closure when the `Step` produces an error.
-    ///
-    /// - parameter onError: The closure to execute when an error occurs.
-    /// - returns: This step.
+    /// - Note: AsyncStream doesn't throw; this is a no-op preserved for API compatibility.
+    @discardableResult
     public final func onError(_ onError: @escaping ((Error) -> ())) -> Step<WorkflowActionableItemType, ActionableItemType, ValueType> {
-        observable = observable.do(onError: onError)
         return self
     }
 
     /// Commit the steps of the `Workflow` sequence.
-    ///
-    /// - returns: The committed `Workflow`.
     @discardableResult
     public final func commit() -> Workflow<WorkflowActionableItemType> {
-        // Side-effects must be chained at the last observable sequence, since errors and complete
-        // events can be emitted by any observables on any steps of the workflow.
-        let disposable = observable
-            .do(onError: workflow.didReceiveError, onCompleted: workflow.didCompleteIfNotYet)
-            .subscribe()
-        _ = workflow.compositeDisposable.insert(disposable)
+        // Launch a task that consumes one value to trigger didComplete.
+        Task { [weak workflow] in
+            var iterator = stream.makeAsyncIterator()
+            _ = try? await iterator.next()
+            workflow?.didComplete()
+        }
         return workflow
     }
 
-    /// Convert the `Workflow` into an obseravble.
-    ///
-    /// - returns: The observable representation of this `Workflow`.
-    public final func asObservable() -> Observable<(ActionableItemType, ValueType)> {
-        return observable
+    /// Convert the `Workflow` into an AsyncStream.
+    public final func asAsyncStream() -> AsyncStream<(ActionableItemType, ValueType)> {
+        return stream
     }
 }
 
-/// `Workflow` related obervable extensions.
-public extension ObservableType {
+/// `Workflow` related AsyncSequence extensions.
+public extension AsyncSequence {
 
-    /// Fork the step from this obervable.
-    ///
-    /// - parameter workflow: The workflow this step belongs to.
-    /// - returns: The newly forked step in the workflow. `nil` if this observable does not conform to the required
-    ///   generic type of (ActionableItemType, ValueType).
-    func fork<WorkflowActionableItemType, ActionableItemType, ValueType>(_ workflow: Workflow<WorkflowActionableItemType>) -> Step<WorkflowActionableItemType, ActionableItemType, ValueType>? {
-        if let stepObservable = self as? Observable<(ActionableItemType, ValueType)> {
-            workflow.didFork()
-            return Step(workflow: workflow, observable: stepObservable)
+    /// Fork the step from this AsyncSequence whose element is (ActionableItemType, ValueType).
+    func fork<WorkflowActionableItemType, ActionableItemType, ValueType>(_ workflow: Workflow<WorkflowActionableItemType>) -> Step<WorkflowActionableItemType, ActionableItemType, ValueType>? where Element == (ActionableItemType, ValueType) {
+        workflow.didFork()
+        // Erase to AsyncStream
+        let stream = AsyncStream<(ActionableItemType, ValueType)> { continuation in
+            let task = Task {
+                for try await value in self {
+                    _ = continuation.yield(value)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { @Sendable _ in
+                task.cancel()
+            }
         }
-        return nil
-    }
-}
-
-/// `Workflow` related `Disposable` extensions.
-public extension Disposable {
-
-    /// Dispose the subscription when the given `Workflow` is disposed.
-    ///
-    /// When using this composition, the subscription closure may freely retain the workflow itself, since the
-    /// subscription closure is disposed once the workflow is disposed, thus releasing the retain cycle before the
-    /// `Workflow` needs to be deallocated.
-    ///
-    /// - note: This is the preferred method when trying to confine a subscription to the lifecycle of a `Workflow`.
-    ///
-    /// - parameter workflow: The workflow to dispose the subscription with.
-    func disposeWith<ActionableItemType>(workflow: Workflow<ActionableItemType>) {
-        _ = workflow.compositeDisposable.insert(self)
-    }
-
-    /// Dispose the subscription when the given `Workflow` is disposed.
-    ///
-    /// When using this composition, the subscription closure may freely retain the workflow itself, since the
-    /// subscription closure is disposed once the workflow is disposed, thus releasing the retain cycle before the
-    /// `Workflow` needs to be deallocated.
-    ///
-    /// - note: This is the preferred method when trying to confine a subscription to the lifecycle of a `Workflow`.
-    ///
-    /// - parameter workflow: The workflow to dispose the subscription with.
-    @available(*, deprecated, renamed: "disposeWith(workflow:)")
-    func disposeWith<ActionableItemType>(worflow: Workflow<ActionableItemType>) {
-        disposeWith(workflow: worflow)
+        return Step(workflow: workflow, stream: stream)
     }
 }

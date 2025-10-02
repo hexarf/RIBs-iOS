@@ -16,7 +16,6 @@
 
 import Dispatch
 import Foundation
-import RxSwift
 
 public class Executor {
 
@@ -32,29 +31,27 @@ public class Executor {
     /// - parameter maxFrameDuration: The maximum duration a single frame should take. Defaults to 33ms.
     /// - parameter logic: The closure logic to perform.
     public static func execute(withDelay delay: TimeInterval, maxFrameDuration: Int = 33, logic: @escaping () -> ()) {
+        // Use a DispatchSourceTimer to tick and accumulate bounded elapsed time.
+        let timer = DispatchSource.makeTimerSource(queue: .main)
         let period = DispatchTimeInterval.milliseconds(maxFrameDuration / 3)
         var lastRunLoopTime = Date().timeIntervalSinceReferenceDate
         var properFrameTime = 0.0
         var didExecute = false
-        _ = Observable<Int>
-            .timer(DispatchTimeInterval.milliseconds(0), period: period, scheduler: MainScheduler.instance)
-            .take(while: {  _ in
-                !didExecute
-            })
-            .subscribe(onNext: { _ in
-                let currentTime = Date().timeIntervalSinceReferenceDate
-                let trueElapsedTime = currentTime - lastRunLoopTime
-                lastRunLoopTime = currentTime
 
-                // If we did drop frame, we under-count the frame duration, which is fine. It
-                // just means the logic is performed slightly later.
-                let boundedElapsedTime = min(trueElapsedTime, Double(maxFrameDuration) / 1000)
-                properFrameTime += boundedElapsedTime
-                if properFrameTime > delay {
-                    didExecute = true
+        timer.setEventHandler {
+            let currentTime = Date().timeIntervalSinceReferenceDate
+            let trueElapsedTime = currentTime - lastRunLoopTime
+            lastRunLoopTime = currentTime
 
-                    logic()
-                }
-            })
+            let boundedElapsedTime = min(trueElapsedTime, Double(maxFrameDuration) / 1000.0)
+            properFrameTime += boundedElapsedTime
+            if !didExecute, properFrameTime > delay {
+                didExecute = true
+                timer.cancel()
+                logic()
+            }
+        }
+        timer.schedule(deadline: .now(), repeating: period)
+        timer.resume()
     }
 }
